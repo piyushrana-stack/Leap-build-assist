@@ -2,6 +2,11 @@
   "manifest_version": 3,
   "name": "LeapHeal: AI Jenkins Debugger",
   "version": "1.0",
+  "icons": {
+    "16": "icons/leap16.png",
+    "48": "icons/leap48.png",
+    "128": "icons/leap128.png"
+  },
   "permissions": ["activeTab"],
   "host_permissions": [
     "https://staging-jenkins-beta.leapfinance.com/job/*",
