@@ -1,10 +1,10 @@
 require("dotenv").config();
-const express    = require("express");
-const cors       = require("cors");
-const Anthropic  = require("@anthropic-ai/sdk");
+const express = require("express");
+const cors = require("cors");
+const Anthropic = require("@anthropic-ai/sdk");
+const fs = require("fs");
+const path = require("path");
 const { execSync } = require("child_process");
-const fs         = require("fs");
-const path       = require("path");
 
 const app = express();
 app.use(cors());
@@ -27,16 +27,16 @@ function getBitbucketAuth() {
     throw new Error("Missing BITBUCKET_WORKSPACE or BITBUCKET_REPO in .env");
   }
 
-  const encoded  = Buffer.from(`${BITBUCKET_EMAIL}:${BITBUCKET_API_TOKEN}`).toString("base64");
+  const encoded = Buffer.from(`${BITBUCKET_EMAIL}:${BITBUCKET_API_TOKEN}`).toString("base64");
   const cloneUrl = `https://${encodeURIComponent(BITBUCKET_EMAIL)}:${BITBUCKET_API_TOKEN}@bitbucket.org/${BITBUCKET_WORKSPACE}/${BITBUCKET_REPO}.git`;
 
   return {
-    authHeader:  `Basic ${encoded}`,
+    authHeader: `Basic ${encoded}`,
     cloneUrl,
-    apiBase:     `https://api.bitbucket.org/2.0/repositories/${BITBUCKET_WORKSPACE}/${BITBUCKET_REPO}`,
-    workspace:   BITBUCKET_WORKSPACE,
-    repo:        BITBUCKET_REPO,
-    baseBranch:  process.env.BASE_BRANCH || "develop",
+    apiBase: `https://api.bitbucket.org/2.0/repositories/${BITBUCKET_WORKSPACE}/${BITBUCKET_REPO}`,
+    workspace: BITBUCKET_WORKSPACE,
+    repo: BITBUCKET_REPO,
+    baseBranch: process.env.BASE_BRANCH || "lame-eslint-bug",
   };
 }
 
@@ -48,18 +48,17 @@ function run(cmd, cwd) {
 
 /** Robustly extract JSON from Claude response (handles markdown fences) */
 function parseJson(text) {
-  // Try 1: already clean JSON
-  try { return JSON.parse(text); } catch (_) {}
+  try { return JSON.parse(text); } catch (_) { /* fall through */ }
 
-  // Try 2: wrapped in ```json ... ```
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
-  if (fenced) { try { return JSON.parse(fenced[1]); } catch (_) {} }
+  if (fenced) {
+    try { return JSON.parse(fenced[1]); } catch (_) { /* fall through */ }
+  }
 
-  // Try 3: find outermost { ... }
   const first = text.indexOf("{");
-  const last  = text.lastIndexOf("}");
+  const last = text.lastIndexOf("}");
   if (first !== -1 && last !== -1) {
-    try { return JSON.parse(text.substring(first, last + 1)); } catch (_) {}
+    try { return JSON.parse(text.substring(first, last + 1)); } catch (_) { /* fall through */ }
   }
 
   throw new Error("Could not parse JSON from Claude response");
@@ -80,7 +79,7 @@ function buildPrDescription({ errorType, explanation, codeChange, buildUrl }) {
     ``,
     "```diff",
     codeChange.before.split("\n").map((l) => `- ${l}`).join("\n"),
-    codeChange.after.split("\n").map((l)  => `+ ${l}`).join("\n"),
+    codeChange.after.split("\n").map((l) => `+ ${l}`).join("\n"),
     "```",
     ``,
     `### Context`,
@@ -105,9 +104,9 @@ app.get("/verify-access", async (req, res) => {
     if (response.status === 200) {
       const data = await response.json();
       return res.json({
-        ok:   true,
+        ok: true,
         repo: data.full_name,
-        msg:  `Connected to ${data.full_name}`,
+        msg: `Connected to ${data.full_name}`,
       });
     }
 
@@ -127,36 +126,54 @@ app.get("/verify-access", async (req, res) => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// POST /heal  — Send Jenkins logs to Claude, get diagnosis + fix
+// POST /heal  — Multi-error structured analysis (UPGRADED)
 // ─────────────────────────────────────────────────────────────────────────────
 app.post("/heal", async (req, res) => {
   const { logs } = req.body;
   if (!logs) return res.status(400).json({ error: "No logs provided" });
 
-  // Trim to last 8000 chars — errors are always at the tail of Jenkins logs
   const trimmedLogs = logs.slice(-8000);
 
   try {
     const msg = await anthropic.messages.create({
       model: "claude-sonnet-4-5",
-      max_tokens: 1500,
-      system: `You are a CI/CD build failure analyst for a TypeScript/React frontend monorepo.
-Given Jenkins console logs, identify the root cause and return ONLY a valid JSON object.
-No markdown, no backticks, no commentary — raw JSON only.
+      max_tokens: 4096,
+      system: `You are a CI/CD build failure analyst for a TypeScript/React frontend monorepo at Leap Finance.
+Given Jenkins console logs, identify ALL errors and return ONLY a valid JSON object — no markdown, no backticks, no commentary.
 
-Return this exact shape:
+JSON shape:
 {
-  "errorType": "short label e.g. TypeScript Error / ESLint / Missing Dependency",
-  "explanation": "1-3 sentences describing what broke and why",
-  "suggestedFix": "step-by-step fix as a plain string",
-  "codeChange": {
-    "file": "relative path from repo root e.g. src/components/Foo.tsx",
-    "before": "the exact broken code snippet — must match file content exactly",
-    "after": "the corrected replacement snippet"
-  }
+  "summary": "One sentence overall diagnosis",
+  "health_score": <number 0-100, where 100=perfect build>,
+  "errors": [
+    {
+      "id": <number>,
+      "error_line": "The exact error line or message from the log",
+      "severity": "critical" | "warning" | "info",
+      "category": "dependency" | "build" | "test" | "deploy" | "config" | "network" | "permission" | "timeout" | "memory" | "syntax",
+      "root_cause": "One-line plain English explanation of WHY this happened",
+      "fix_summary": "One-line description of the fix",
+      "fix_code": "The exact command or code change to fix this — must be copy-pasteable",
+      "fix_type": "command" | "config" | "code" | "manual",
+      "confidence": <number 0.0 to 1.0>,
+      "codeChange": {
+        "file": "relative path to the file, e.g. src/components/Foo.tsx",
+        "before": "the exact broken code snippet",
+        "after": "the corrected code snippet"
+      }
+    }
+  ]
 }
 
-Set codeChange to null if the fix cannot be expressed as a single-file snippet (e.g. missing npm package).`,
+Rules:
+- Return ONLY valid JSON, nothing else
+- Sort errors by severity: critical first, then warning, then info
+- Be specific in fix_code — real commands, real config changes, not placeholders
+- For dependency errors: give exact install/upgrade commands
+- For config errors: show the exact config line to change
+- If no single-file code change applies for an error, set its codeChange to null
+- If the build actually succeeded or has no errors, return health_score: 100 and empty errors array
+- Maximum 15 errors, prioritize by severity`,
       messages: [
         { role: "user", content: `Analyze these Jenkins logs:\n\n${trimmedLogs}` },
       ],
@@ -171,16 +188,92 @@ Set codeChange to null if the fix cannot be expressed as a single-file snippet (
   } catch (err) {
     console.error("HEAL ERROR:", err.message);
     res.status(500).json({
-      errorType:    "Server Error",
-      explanation:  "Failed to analyze logs.",
-      suggestedFix: err.message,
-      codeChange:   null,
+      summary: "Failed to analyze logs: " + err.message,
+      health_score: 0,
+      errors: [],
     });
   }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// POST /apply-fix  — Use local repo → apply fix → push branch → open Bitbucket PR
+// POST /explain  — Deep-dive on a single error
+// ─────────────────────────────────────────────────────────────────────────────
+app.post("/explain", async (req, res) => {
+  try {
+    const { error, logContext } = req.body;
+    if (!error) return res.status(400).json({ error: "No error provided" });
+
+    const msg = await anthropic.messages.create({
+      model: "claude-sonnet-4-5",
+      max_tokens: 1500,
+      messages: [
+        {
+          role: "user",
+          content: `You are a DevOps expert at Leap Finance. A Jenkins build failed with this error:
+
+Error: ${error.error_line}
+Category: ${error.category}
+Root Cause: ${error.root_cause}
+
+Surrounding log context:
+${logContext || "Not available"}
+
+Give me:
+1. A detailed explanation of why this happened (3-4 sentences)
+2. Complete step-by-step fix with all commands needed
+3. How to prevent this in the future (1-2 sentences)
+
+Be concise and practical. No fluff. Return plain text, not JSON.`,
+        },
+      ],
+    });
+
+    res.json({ explanation: msg.content[0].text });
+  } catch (err) {
+    console.error("Explain error:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /chat  — Ask anything about the build
+// ─────────────────────────────────────────────────────────────────────────────
+app.post("/chat", async (req, res) => {
+  try {
+    const { question, errors, logs } = req.body;
+    if (!question) return res.status(400).json({ error: "No question" });
+
+    const errorSummary = (errors || [])
+      .map(
+        (e, i) =>
+          `${i + 1}. [${e.severity.toUpperCase()}] ${e.category}: ${e.error_line}\n   Root cause: ${e.root_cause}\n   Fix: ${e.fix_summary}`
+      )
+      .join("\n\n");
+
+    const msg = await anthropic.messages.create({
+      model: "claude-sonnet-4-5",
+      max_tokens: 2048,
+      system: `You are a DevOps AI Co-pilot embedded in a Jenkins Chrome extension at Leap Finance.
+You have full context of the current build log and all identified errors.
+Be concise, practical, and give copy-pasteable solutions.
+Format responses in plain text with clear sections. Keep it brief — the user reads this in a small panel.`,
+      messages: [
+        {
+          role: "user",
+          content: `BUILD ERRORS:\n${errorSummary || "None identified"}\n\nBUILD LOG (last 5000 chars):\n${(logs || "").slice(-5000)}\n\nQUESTION: ${question}`,
+        },
+      ],
+    });
+
+    res.json({ answer: msg.content[0].text });
+  } catch (err) {
+    console.error("Chat error:", err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /apply-fix  — Local repo → apply fix → push → Bitbucket PR
 // ─────────────────────────────────────────────────────────────────────────────
 app.post("/apply-fix", async (req, res) => {
   const { codeChange, errorType, explanation, buildUrl } = req.body;
@@ -198,7 +291,7 @@ app.post("/apply-fix", async (req, res) => {
 
   const repoPath = process.env.REPO_PATH;
   if (!repoPath) {
-    return res.status(500).json({ error: "Missing REPO_PATH in .env — set it to your local repo path e.g. /Users/piyushrana/projects/scholar-portal" });
+    return res.status(500).json({ error: "Missing REPO_PATH in .env — set it to your local repo path" });
   }
   if (!fs.existsSync(repoPath)) {
     return res.status(500).json({ error: `REPO_PATH does not exist: ${repoPath}` });
@@ -207,22 +300,21 @@ app.post("/apply-fix", async (req, res) => {
   const { authHeader, apiBase, workspace, repo, baseBranch } = auth;
   const fixBranch = `leapheal/fix-${Date.now()}`;
 
-  // Track original branch so we can switch back after
   let originalBranch = "";
 
   try {
-    // ── 1. Confirm it's a valid git repo ─────────────────────────────────────
+    // 1. Confirm valid git repo
     try {
       run(`git rev-parse --is-inside-work-tree`, repoPath);
     } catch {
       throw new Error(`REPO_PATH is not a git repository: ${repoPath}`);
     }
 
-    // ── 2. Save current branch so we restore it at the end ───────────────────
+    // 2. Save current branch
     originalBranch = execSync("git rev-parse --abbrev-ref HEAD", { cwd: repoPath }).toString().trim();
     console.log(`LeapHeal: Current branch is "${originalBranch}"`);
 
-    // ── 3. Make sure working tree is clean before we do anything ─────────────
+    // 3. Ensure clean working tree
     const status = execSync("git status --porcelain", { cwd: repoPath }).toString().trim();
     if (status) {
       throw new Error(
@@ -230,16 +322,16 @@ app.post("/apply-fix", async (req, res) => {
       );
     }
 
-    // ── 4. Pull latest on base branch ────────────────────────────────────────
+    // 4. Pull latest on base branch
     console.log(`LeapHeal: Pulling latest ${baseBranch}...`);
     run(`git checkout ${baseBranch}`, repoPath);
     run(`git pull origin ${baseBranch}`, repoPath);
 
-    // ── 5. Create and checkout fix branch ────────────────────────────────────
+    // 5. Create fix branch
     run(`git checkout -b ${fixBranch}`, repoPath);
     console.log(`LeapHeal: Created branch ${fixBranch}`);
 
-    // ── 6. Apply the fix ─────────────────────────────────────────────────────
+    // 6. Apply the fix
     const filePath = path.join(repoPath, codeChange.file);
 
     if (!fs.existsSync(filePath)) {
@@ -259,7 +351,7 @@ app.post("/apply-fix", async (req, res) => {
     fs.writeFileSync(filePath, newContent, "utf8");
     console.log(`LeapHeal: Applied fix to ${codeChange.file}`);
 
-    // ── 7. Stage & commit ────────────────────────────────────────────────────
+    // 7. Stage & commit
     const commitMsg = [
       `fix: ${errorType || "LeapHeal auto-fix"}`,
       "",
@@ -271,20 +363,20 @@ app.post("/apply-fix", async (req, res) => {
     run(`git add "${codeChange.file}"`, repoPath);
     run(`git commit -m ${JSON.stringify(commitMsg)}`, repoPath);
 
-    // ── 8. Push fix branch ───────────────────────────────────────────────────
+    // 8. Push fix branch
     run(`git push origin ${fixBranch}`, repoPath);
     console.log(`LeapHeal: Pushed ${fixBranch}`);
 
-    // ── 9. Switch back to original branch ────────────────────────────────────
+    // 9. Restore original branch
     run(`git checkout ${originalBranch}`, repoPath);
     console.log(`LeapHeal: Restored branch "${originalBranch}"`);
 
-    // ── 10. Open PR via Bitbucket REST API ───────────────────────────────────
+    // 10. Open PR via Bitbucket REST API
     const prPayload = {
       title: `[LeapHeal] Fix: ${errorType || "Build failure"}`,
       description: buildPrDescription({ errorType, explanation, codeChange, buildUrl }),
       source: {
-        branch:     { name: fixBranch },
+        branch: { name: fixBranch },
         repository: { full_name: `${workspace}/${repo}` },
       },
       destination: {
@@ -296,9 +388,9 @@ app.post("/apply-fix", async (req, res) => {
     const prRes = await fetch(`${apiBase}/pullrequests`, {
       method: "POST",
       headers: {
-        Authorization:  authHeader,
+        Authorization: authHeader,
         "Content-Type": "application/json",
-        Accept:         "application/json",
+        Accept: "application/json",
       },
       body: JSON.stringify(prPayload),
     });
@@ -312,15 +404,15 @@ app.post("/apply-fix", async (req, res) => {
     console.log("LeapHeal: PR created →", pr.links.html.href);
 
     res.json({
-      prUrl:  pr.links.html.href,
+      prUrl: pr.links.html.href,
       branch: fixBranch,
-      prId:   pr.id,
+      prId: pr.id,
     });
 
   } catch (err) {
     console.error("APPLY-FIX ERROR:", err.message);
 
-    // Best-effort: restore original branch if something went wrong mid-flow
+    // Best-effort: restore original branch
     if (originalBranch) {
       try { run(`git checkout ${originalBranch}`, repoPath); } catch (_) {}
     }
@@ -337,6 +429,8 @@ app.listen(PORT, () => {
   console.log(`🩺 LeapHeal Proxy running on http://localhost:${PORT}`);
   console.log(`   Endpoints:`);
   console.log(`   GET  /verify-access  — test Bitbucket credentials`);
-  console.log(`   POST /heal           — analyze Jenkins logs`);
+  console.log(`   POST /heal           — analyze Jenkins logs (multi-error)`);
+  console.log(`   POST /explain        — deep-dive on single error`);
+  console.log(`   POST /chat           — ask AI about the build`);
   console.log(`   POST /apply-fix      — create Bitbucket PR with fix`);
 });
