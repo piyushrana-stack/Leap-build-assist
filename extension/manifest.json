@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "LeapHeal: AI Jenkins Debugger",
+  "version": "1.0",
+  "permissions": ["activeTab"],
+  "host_permissions": [
+    "https://staging-jenkins-beta.leapfinance.com/job/*",
+    "http://localhost:3000/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["https://staging-jenkins-beta.leapfinance.com/job/*/*/console"],
+      "js": ["content.js"],
+      "css": ["styles.css"]
+    }
+  ]
+}
